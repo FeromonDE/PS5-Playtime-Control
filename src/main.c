@@ -10,7 +10,9 @@
 #include <signal.h>
 #include <errno.h>
 
+#ifndef DIR
 #define DIR "/data/ps5-playtime-control"
+#endif
 #define PERIOD 2
 #define CHECKPOINT 30
 extern int sceUserServiceInitialize(void *);
@@ -162,6 +164,7 @@ int main(void) {
             active=1;
         }
         if(active) {
+            if(last_app!=app && dirty>0) dirty=CHECKPOINT;
             if(s.limit!=limit) { s.limit=limit; s.mask=0; dirty=CHECKPOINT; }
             if(dirty>=CHECKPOINT) {
                 if(save(&s)!=0) { perror("checkpoint"); break; }
