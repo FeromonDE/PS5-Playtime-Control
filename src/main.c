@@ -9,6 +9,9 @@
 #include <sys/stat.h>
 #include <signal.h>
 #include <errno.h>
+#ifdef __PROSPERO__
+#include <sys/syscall.h>
+#endif
 
 #ifndef DATA_DIR
 #define DATA_DIR "/data/ps5-playtime-control"
@@ -149,6 +152,9 @@ int main(void) {
     if(mkdir(DATA_DIR,0700)!=0 && errno!=EEXIST) return 1;
     int lock=open(DATA_DIR "/lock",O_CREAT|O_RDWR,0600);
     if(lock<0||flock(lock,LOCK_EX|LOCK_NB)!=0) return 1;
+#ifdef __PROSPERO__
+    if(syscall(SYS_thr_set_name,-1,"PS5Playtime.elf")==-1) perror("set process name");
+#endif
     signal(SIGINT,on_signal); signal(SIGTERM,on_signal); signal(SIGPIPE,SIG_IGN);
     umask(0077);
     configure_tz();
