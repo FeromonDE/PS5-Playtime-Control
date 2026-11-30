@@ -7,6 +7,7 @@
 #include <poll.h>
 
 #include <ctype.h>
+#include <dirent.h>
 #include "web_page.h"
 
 #ifndef WEB_PORT
@@ -53,7 +54,7 @@ static profile_row *find_row(profile_row *rows,size_t *n,uint32_t id) {
     return p;
 }
 static int read_schedules(profile_row *rows,size_t *n) {
-    FILE *f=fopen(DIR "/limits.txt","r");
+    FILE *f=fopen(DATA_DIR "/limits.txt","r");
     if(!f) return errno==ENOENT?0:-1;
     char line[256]; int result=0;
     while(fgets(line,sizeof line,f)) {
@@ -83,14 +84,14 @@ static int update_schedule(const char *body) {
         if(k<0||(size_t)k>=sizeof buf-used) return -1;
         used+=(size_t)k;
     }
-    return atomic_write(DIR "/limits.txt",buf);
+    return atomic_write(DATA_DIR "/limits.txt",buf);
 }
 /* Called by monitor only. All service calls stay on the monitor thread. */
 static void web_publish(uint32_t user,int day,int weekday,int game,const char *title,
                         int counting,unsigned seconds,int scan) {
     profile_row local[MAX_PROFILES]={0}; size_t n=0;
     if(scan) {
-        playtime_dir_handle *d=opendir("/user/home");
+        DIR *d=opendir("/user/home");
         if(d) {
             struct dirent *e;
             while((e=readdir(d))) {
@@ -174,7 +175,7 @@ static int key_valid(const char *k) {
     return diff==0;
 }
 static int init_key(void) {
-    FILE *f=fopen(DIR "/web-token.txt","r");
+    FILE *f=fopen(DATA_DIR "/web-token.txt","r");
     if(f) {
         char buf[80]={0};
         int ok=fgets(buf,sizeof buf,f)!=NULL; fclose(f);
@@ -196,7 +197,7 @@ static int init_key(void) {
     close(fd);
     for(int i=0;i<32;i++) snprintf(web_key+2*i,3,"%02x",(unsigned)r[i]);
     char body[66]; snprintf(body,sizeof body,"%s\n",web_key);
-    return atomic_write(DIR "/web-token.txt",body);
+    return atomic_write(DATA_DIR "/web-token.txt",body);
 }
 static int64_t web_ms(void) {
     struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&t)!=0) return -1;
@@ -225,7 +226,7 @@ static int send_all(int fd,const char *p,size_t n,int64_t deadline) {
 static void respond(int fd,int code,const char *type,const char *body) {
     const char *reason=code==200?"OK":code==400?"Bad Request":code==401?"Unauthorized":
         code==404?"Not Found":code==405?"Method Not Allowed":"Internal Server Error";
-    char hdr[512]; size_t n=strlen(body);
+    char hdr[1024]; size_t n=strlen(body);
     int k=snprintf(hdr,sizeof hdr,"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
         "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
