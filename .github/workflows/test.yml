@@ -1,0 +1,20 @@
+name: Host tests
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test without PS5 SDK
+        run: |
+          cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread tests/test.c -o /tmp/playtime-test
+          cd "$(mktemp -d)"
+          /tmp/playtime-test
