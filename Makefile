@@ -1,0 +1,12 @@
+ifndef PS5_PAYLOAD_SDK
+$(error Set PS5_PAYLOAD_SDK to the installed SDK directory)
+endif
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+CFLAGS += -std=gnu11 -O2 -Wall -Wextra
+LDLIBS += -lkernel_sys -lSceSystemService -lSceUserService
+all: ps5-playtime-control.elf
+ps5-playtime-control.elf: src/main.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
+clean:
+	rm -f ps5-playtime-control.elf
+.PHONY: all clean
