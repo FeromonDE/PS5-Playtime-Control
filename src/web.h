@@ -18,7 +18,7 @@
 typedef struct { uint32_t id; int m[7]; char name[96]; } profile_row;
 typedef struct {
     uint32_t user; int day, weekday, game, counting;
-    unsigned seconds; char title[64];
+    unsigned seconds; char title[64], game_name[GAME_NAME_SIZE];
     size_t count; profile_row profiles[MAX_PROFILES];
 } web_snapshot;
 static web_snapshot snapshot;
@@ -29,6 +29,7 @@ static pthread_t web_thread;
 static int web_started;
 static int web_stop;
 extern int sceUserServiceGetUserName(uint32_t, char *, size_t);
+extern int sceUserServiceGetLoginUserIdList(uint32_t [4]);
 
 static int valid_id(uint32_t id) { return id!=0 && id!=UINT32_MAX; }
 static int parse_id(const char *str,uint32_t *id) {
@@ -88,9 +89,14 @@ static int update_schedule(const char *body) {
 }
 /* Called by monitor only. All service calls stay on the monitor thread. */
 static void web_publish(uint32_t user,int day,int weekday,int game,const char *title,
-                        int counting,unsigned seconds,int scan) {
+                        const char *game_name,int counting,unsigned seconds,int scan) {
     profile_row local[MAX_PROFILES]={0}; size_t n=0;
     if(scan) {
+        if(valid_id(user)) find_row(local,&n,user);
+        uint32_t logged_in[4]={0};
+        if(sceUserServiceGetLoginUserIdList(logged_in)==0) {
+            for(size_t i=0;i<sizeof logged_in/sizeof *logged_in;i++) find_row(local,&n,logged_in[i]);
+        }
         DIR *d=opendir("/user/home");
         if(d) {
             struct dirent *e;
@@ -100,7 +106,7 @@ static void web_publish(uint32_t user,int day,int weekday,int game,const char *t
             }
             closedir(d);
         }
-        if(valid_id(user)) find_row(local,&n,user);
+        read_schedules(local,&n);
         for(size_t i=0;i<n;i++) {
             char name[96]={0};
             if(sceUserServiceGetUserName(local[i].id,name,sizeof name)==0) {
@@ -112,6 +118,7 @@ static void web_publish(uint32_t user,int day,int weekday,int game,const char *t
     snapshot.user=user; snapshot.day=day; snapshot.weekday=weekday;
     snapshot.game=game; snapshot.counting=counting; snapshot.seconds=seconds;
     snprintf(snapshot.title,sizeof snapshot.title,"%s",title);
+    snprintf(snapshot.game_name,sizeof snapshot.game_name,"%s",game_name);
     if(scan) { snapshot.count=n; memcpy(snapshot.profiles,local,n*sizeof *local); }
     pthread_mutex_unlock(&snapshot_lock);
 }
@@ -183,11 +190,13 @@ static int make_status(char *out,size_t cap) {
     pthread_mutex_lock(&snapshot_lock); s=snapshot; pthread_mutex_unlock(&snapshot_lock);
     if(read_schedules(s.profiles,&s.count)!=0) return -1;
     if(valid_id(s.user)) find_row(s.profiles,&s.count,s.user);
-    char title[400],date[64];
-    if(!json_string(title,sizeof title,s.title)) return -1;
+    char title[400],game_name[6*GAME_NAME_SIZE+3],date[64];
+    if(!json_string(title,sizeof title,s.title)||
+       !json_string(game_name,sizeof game_name,s.game_name)) return -1;
     snprintf(date,sizeof date,"%04d-%02d-%02d",s.day/10000,s.day/100%100,s.day%100);
-    int k=snprintf(out,cap,"{\"date\":\"%s\",\"weekday\":%d,\"active\":\"%08x\",\"game\":%s,\"title\":%s,\"profiles\":[",
-           date,s.weekday,(unsigned)s.user,s.game?"true":"false",title);
+    int k=snprintf(out,cap,"{\"date\":\"%s\",\"weekday\":%d,\"active\":\"%08x\","
+           "\"game\":%s,\"title\":%s,\"gameName\":%s,\"profiles\":[",
+           date,s.weekday,(unsigned)s.user,s.game?"true":"false",title,game_name);
     if(k<0||(size_t)k>=cap) return -1;
     size_t used=(size_t)k;
     for(size_t i=0;i<s.count;i++) {

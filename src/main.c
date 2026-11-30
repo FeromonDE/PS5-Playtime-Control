@@ -146,6 +146,7 @@ static int warn_if_needed(counter *s) {
     }
     return 0;
 }
+#include "game_name.h"
 #include "web.h"
 
 int main(void) {
@@ -164,6 +165,7 @@ int main(void) {
     else fprintf(stderr,"Web interface unavailable; continuing monitor\n");
     counter s={0}; int active=0, last_app=0, dirty=0;
     time_t last_scan=0;
+    char last_title_id[64]={0},game_name[GAME_NAME_SIZE]={0};
     uint32_t last_user=0;
     struct timespec prev={0}; time_t prevwall=0;
     while(!stop) {
@@ -175,8 +177,8 @@ int main(void) {
         uint32_t user=0;
         int user_rc=sceUserServiceGetForegroundUser(&user);
         int app=sceSystemServiceGetAppIdOfRunningBigApp();
-        char title[64]={0};
-        int game=user_rc==0&&user!=0&&user!=UINT32_MAX&&is_game(app,title);
+        char title_id[64]={0};
+        int game=user_rc==0&&user!=0&&user!=UINT32_MAX&&is_game(app,title_id);
         int limit=(day&&user_rc==0)?limit_for(user,weekday):-1;
         if(limit>=0) {
             int extension=read_extension(user,day);
@@ -185,7 +187,7 @@ int main(void) {
         char status[256];
         if(user!=last_user||app!=last_app||!prevwall) {
             snprintf(status,sizeof status,"user=%08x user_rc=%08x app=%d title=%s day=%d\n",
-                     (unsigned)user,(unsigned)user_rc,app,title,day);
+                     (unsigned)user,(unsigned)user_rc,app,title_id,day);
             printf("%s",status); atomic_write(DATA_DIR "/status.txt",status);
         }
         double delta=(double)(now.tv_sec-prev.tv_sec)+(now.tv_nsec-prev.tv_nsec)/1e9;
@@ -213,7 +215,15 @@ int main(void) {
             if(warn_if_needed(&s)<0) fprintf(stderr,"notification or state write failed\n");
         }
         int scan=!last_scan||user!=last_user||difftime(wall,last_scan)>=30||wall<last_scan;
-        web_publish(user_rc==0?user:0,day,weekday,game,title,active,active?s.seconds:0,scan);
+        if(!game) {
+            last_title_id[0]=0;
+            game_name[0]=0;
+        } else if(strcmp(last_title_id,title_id)||(!game_name[0]&&scan)) {
+            read_game_name(title_id,game_name);
+            snprintf(last_title_id,sizeof last_title_id,"%s",title_id);
+        }
+        web_publish(user_rc==0?user:0,day,weekday,game,title_id,game_name,
+                    active,active?s.seconds:0,scan);
         if(scan) last_scan=wall;
         last_user=user; last_app=app; prev=now; prevwall=wall;
         sleep(PERIOD);

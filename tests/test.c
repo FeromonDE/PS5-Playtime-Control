@@ -1,11 +1,15 @@
 #include <assert.h>
 #define DATA_DIR "./test-state"
+#define METADATA_ROOT "./test-metadata"
 #define main payload_main
 #include "../src/main.c"
 #undef main
 static int toasts;
 int sceUserServiceInitialize(void *p) { (void)p; return 0; }
-int sceUserServiceGetUserName(uint32_t u,char *name,size_t n) { (void)u; snprintf(name,n,"Test user"); return 0; }
+int sceUserServiceGetUserName(uint32_t u,char *name,size_t n) {
+    snprintf(name,n,"%s",u==1?"Алекс":"Мария"); return 0;
+}
+int sceUserServiceGetLoginUserIdList(uint32_t users[4]) { users[0]=1; users[1]=2; return 0; }
 int sceUserServiceGetForegroundUser(uint32_t *u) { *u=1; return 0; }
 int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 1; }
 int sceLncUtilGetAppTitleId(int a,char *t) { (void)a; strcpy(t,"PPSA12345"); return 0; }
@@ -32,7 +36,41 @@ static void post_request(const char *path,const char *headers,const char *body,c
     assert(n>0&&(size_t)n<sizeof req);
     check_http(req,expected);
 }
+static void check_game_names(void) {
+    char name[GAME_NAME_SIZE];
+    assert(ps5_game_name("{\"ignore\":[{\"titleName\":\"Wrong\"}],\"localizedParameters\":{"
+                         "\"defaultLanguage\":\"en-US\",\"en-US\":{\"titleName\":\"Default\"},"
+                         "\"ru-RU\":{\"titleName\":\"\\u0418гра \\\"Демо\\\" \\uD83C\\uDFAE\"}}}",name));
+    assert(!strcmp(name,"Игра \"Демо\" 🎮"));
+    assert(ps5_game_name("{\"localizedParameters\":{\"defaultLanguage\":\"de-DE\","
+                         "\"de-DE\":{\"titleName\":\"Beispiel\"},"
+                         "\"en-US\":{\"titleName\":\"Default\"}}}",name));
+    assert(!strcmp(name,"Beispiel"));
+    assert(!ps5_game_name("{\"localizedParameters\":{\"ru-RU\":{\"titleName\":\"\\uD800\"}}}",name));
+
+    unsigned char sfo[]={
+        0,'P','S','F', 1,1,0,0, 36,0,0,0, 42,0,0,0, 1,0,0,0,
+        0,0,4,2, 9,0,0,0, 9,0,0,0, 0,0,0,0,
+        'T','I','T','L','E',0, 'P','S','4',' ','G','a','m','e',0
+    };
+    assert(ps4_game_name(sfo,sizeof sfo,name) && !strcmp(name,"PS4 Game"));
+    assert(!ps4_game_name(sfo,sizeof sfo-1,name));
+    sfo[12]=255;
+    assert(!ps4_game_name(sfo,sizeof sfo,name));
+
+    assert(mkdir(METADATA_ROOT,0700)==0);
+    assert(mkdir(METADATA_ROOT "/user",0700)==0);
+    assert(mkdir(METADATA_ROOT "/user/appmeta",0700)==0);
+    assert(mkdir(METADATA_ROOT "/user/appmeta/PPSA12345",0700)==0);
+    assert(atomic_write(METADATA_ROOT "/user/appmeta/PPSA12345/param.json",
+                        "{\"localizedParameters\":{\"en-US\":{\"titleName\":\"Demo Game\"}}}")==0);
+    read_game_name("PPSA12345",name);
+    assert(!strcmp(name,"Demo Game"));
+    read_game_name("PPSA99999",name);
+    assert(!name[0]);
+}
 int main(void) {
+    check_game_names();
     assert(mkdir(DATA_DIR,0700)==0 || errno==EEXIST);
     assert(atomic_write(DATA_DIR "/limits.txt","00000001 60 60 60 60 60 120 -1\n")==0);
     assert(limit_for(1,0)==3600 && limit_for(1,5)==7200);
@@ -57,7 +95,7 @@ int main(void) {
     struct tm november={.tm_year=126,.tm_mon=10,.tm_mday=30,.tm_hour=12,.tm_isdst=-1};
     time_t monday=mktime(&november);
     assert(monday!=(time_t)-1);
-    web_publish(1,20261130,0,1,"PPSA12345",1,3905,1);
+    web_publish(1,20261130,0,1,"PPSA12345","Игра \"Демо\"",1,3905,1);
     assert(extend_time("1 20261130 15",monday)==NULL);
     assert(read_extension(1,20261130)==1205 && limit_for(1,0)==3600);
     assert(read_extension(1,20261201)==0 && read_extension(2,20261130)==0);
@@ -73,7 +111,8 @@ int main(void) {
     assert(save(&a)==0 && load(&b,1,20261130,MAX_EFFECTIVE_LIMIT)==0 && b.limit==MAX_EFFECTIVE_LIMIT);
     char *json=malloc(128*1024); assert(json);
     assert(make_status(json,128*1024)==0 && strstr(json,"\"seconds\":3905") &&
-           strstr(json,"\"limitSeconds\":4805,\"extensionSeconds\":1205") && strstr(json,"00000002"));
+           strstr(json,"\"limitSeconds\":4805,\"extensionSeconds\":1205") &&
+           strstr(json,"\"gameName\":\"Игра \\\"Демо\\\"\"") && strstr(json,"\"name\":\"Мария\""));
     free(json);
 
     const char *test_key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
