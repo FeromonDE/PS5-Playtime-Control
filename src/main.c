@@ -15,6 +15,9 @@
 #endif
 #define PERIOD 2
 #define CHECKPOINT 30
+#define MAX_DAILY_MINUTES 1440
+#define MAX_EXTRA_SECONDS (MAX_DAILY_MINUTES * 60)
+#define MAX_EFFECTIVE_LIMIT (2 * MAX_EXTRA_SECONDS)
 extern int sceUserServiceInitialize(void *);
 extern int sceUserServiceGetForegroundUser(uint32_t *);
 extern int sceSystemServiceGetAppIdOfRunningBigApp(void);
@@ -57,7 +60,7 @@ static int load(counter *s,uint32_t u,int day,int limit) {
     unsigned v,secs,mask; int oldlimit;
     int n=fscanf(f,"%u %u %u %d",&v,&secs,&mask,&oldlimit);
     fclose(f);
-    if(n!=4||v!=1||secs>172800||mask>15||oldlimit<0||oldlimit>86400) return -1;
+    if(n!=4||v!=1||secs>172800||mask>15||oldlimit<0||oldlimit>MAX_EFFECTIVE_LIMIT) return -1;
     s->seconds=secs; s->mask=oldlimit==limit?mask:0;
     return 0;
 }
@@ -71,10 +74,25 @@ static int limit_for(uint32_t user,int weekday) {
                      &m[0],&m[1],&m[2],&m[3],&m[4],&m[5],&m[6],&extra);
         if(n!=8||id!=user) continue;
         int valid=1;
-        for(int i=0;i<7;i++) if(m[i]<-1||m[i]>1440) valid=0;
+        for(int i=0;i<7;i++) if(m[i]<-1||m[i]>MAX_DAILY_MINUTES) valid=0;
         if(valid) result=m[weekday]<0?-1:m[weekday]*60;
     }
     fclose(f); return result;
+}
+static void extension_path(char *out,size_t len,uint32_t user,int day) {
+    snprintf(out,len,DATA_DIR "/%08x-%08d.extension",(unsigned)user,day);
+}
+static int read_extension(uint32_t user,int day) {
+    char path[160];
+    extension_path(path,sizeof path,user,day);
+    FILE *f=fopen(path,"r");
+    if(!f) return errno==ENOENT?0:-1;
+    unsigned seconds;
+    char extra;
+    int n=fscanf(f,"%6u %c",&seconds,&extra);
+    int failed=ferror(f);
+    fclose(f);
+    return !failed&&n==1&&seconds<=MAX_EXTRA_SECONDS?(int)seconds:-1;
 }
 static void configure_tz(void) {
     FILE *f=fopen(DATA_DIR "/timezone.txt","r");
@@ -87,6 +105,12 @@ static void configure_tz(void) {
         fclose(f);
     }
     tzset();
+}
+static int calendar_day(time_t wall,int *weekday) {
+    struct tm t;
+    if(wall==(time_t)-1||!localtime_r(&wall,&t)||t.tm_year<120) return 0;
+    *weekday=(t.tm_wday+6)%7;
+    return (t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday;
 }
 static int is_game(int app,char *title) {
     if(app<=0) return 0;
@@ -129,7 +153,7 @@ int main(void) {
     umask(0077);
     configure_tz();
     int init=sceUserServiceInitialize(NULL);
-    printf("PS5 Playtime Control 0.2.0, user service init=%08x\n",(unsigned)init);
+    printf("PS5 Playtime Control 0.3.0, user service init=%08x\n",(unsigned)init);
     if(web_start()==0) printf("Web interface: port %d\n",WEB_PORT);
     else fprintf(stderr,"Web interface unavailable; continuing monitor\n");
     counter s={0}; int active=0, last_app=0, dirty=0;
@@ -139,15 +163,19 @@ int main(void) {
     while(!stop) {
         struct timespec now;
         if(clock_gettime(CLOCK_MONOTONIC,&now)!=0) break;
-        time_t wall=time(NULL); struct tm t;
-        int date_ok=wall!=(time_t)-1&&localtime_r(&wall,&t)!=NULL&&t.tm_year>=120;
-        int day=date_ok?(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday:0;
+        time_t wall=time(NULL);
+        int weekday=0;
+        int day=calendar_day(wall,&weekday);
         uint32_t user=0;
         int user_rc=sceUserServiceGetForegroundUser(&user);
         int app=sceSystemServiceGetAppIdOfRunningBigApp();
         char title[64]={0};
         int game=user_rc==0&&user!=0&&user!=UINT32_MAX&&is_game(app,title);
-        int limit=(date_ok&&user_rc==0)?limit_for(user,(t.tm_wday+6)%7):-1;
+        int limit=(day&&user_rc==0)?limit_for(user,weekday):-1;
+        if(limit>=0) {
+            int extension=read_extension(user,day);
+            if(extension>0) limit+=extension;
+        }
         char status[256];
         if(user!=last_user||app!=last_app||!prevwall) {
             snprintf(status,sizeof status,"user=%08x user_rc=%08x app=%d title=%s day=%d\n",
@@ -179,7 +207,7 @@ int main(void) {
             if(warn_if_needed(&s)<0) fprintf(stderr,"notification or state write failed\n");
         }
         int scan=!last_scan||user!=last_user||difftime(wall,last_scan)>=30||wall<last_scan;
-        web_publish(user_rc==0?user:0,day,date_ok?(t.tm_wday+6)%7:0,game,title,active,active?s.seconds:0,scan);
+        web_publish(user_rc==0?user:0,day,weekday,game,title,active,active?s.seconds:0,scan);
         if(scan) last_scan=wall;
         last_user=user; last_app=app; prev=now; prevwall=wall;
         sleep(PERIOD);

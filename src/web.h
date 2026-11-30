@@ -42,7 +42,7 @@ static int parse_schedule(const char *line,profile_row *p) {
     char id[16], extra; int m[7];
     if(sscanf(line,"%15s %d %d %d %d %d %d %d %c",id,&m[0],&m[1],&m[2],
              &m[3],&m[4],&m[5],&m[6],&extra)!=8||parse_id(id,&p->id)!=0) return -1;
-    for(int i=0;i<7;i++) if(m[i]<-1||m[i]>1440) return -1;
+    for(int i=0;i<7;i++) if(m[i]<-1||m[i]>MAX_DAILY_MINUTES) return -1;
     memcpy(p->m,m,sizeof m); return 0;
 }
 static profile_row *find_row(profile_row *rows,size_t *n,uint32_t id) {
@@ -115,6 +115,50 @@ static void web_publish(uint32_t user,int day,int weekday,int game,const char *t
     if(scan) { snapshot.count=n; memcpy(snapshot.profiles,local,n*sizeof *local); }
     pthread_mutex_unlock(&snapshot_lock);
 }
+static int played_seconds(const web_snapshot *s,uint32_t id,int day,unsigned *seconds) {
+    *seconds=0;
+    if(!day) return 0;
+    if(s->counting&&s->user==id&&s->day==day) {
+        *seconds=s->seconds;
+        return 0;
+    }
+    counter saved;
+    int rc=load(&saved,id,day,-1);
+    *seconds=saved.seconds;
+    return rc;
+}
+static const char *extend_time(const char *body,time_t wall) {
+    char id_text[16],date[16],amount[16],extra;
+    uint32_t id;
+    if(sscanf(body,"%15s %15s %15s %c",id_text,date,amount,&extra)!=3||
+       parse_id(id_text,&id)!=0||strlen(date)!=8||
+       strspn(date,"0123456789")!=8||strlen(amount)>4||
+       strspn(amount,"0123456789")!=strlen(amount)) {
+        return "invalid_extension";
+    }
+    int minutes=atoi(amount);
+    if(minutes<1||minutes>MAX_DAILY_MINUTES) return "invalid_extension";
+
+    int weekday,day=calendar_day(wall,&weekday);
+    if(!day||day!=atoi(date)) return "date_changed";
+    int limit=limit_for(id,weekday);
+    if(limit<0) return "unlimited";
+
+    web_snapshot s;
+    pthread_mutex_lock(&snapshot_lock); s=snapshot; pthread_mutex_unlock(&snapshot_lock);
+    int extension=read_extension(id,day);
+    unsigned played;
+    if(extension<0||played_seconds(&s,id,day,&played)!=0) return "storage";
+    int used=(int)played;
+    int effective=limit+extension;
+    int new_extension=(used>effective?used:effective)-limit+minutes*60;
+    if(new_extension>MAX_EXTRA_SECONDS) return "extension_cap";
+
+    char path[160],value[16];
+    extension_path(path,sizeof path,id,day);
+    snprintf(value,sizeof value,"%d\n",new_extension);
+    return atomic_write(path,value)==0?NULL:"storage";
+}
 static size_t json_string(char *out,size_t cap,const char *s) {
     size_t n=0;
     if(cap<3) return 0;
@@ -150,18 +194,15 @@ static int make_status(char *out,size_t cap) {
         profile_row *p=&s.profiles[i];
         char name[600], fallback[16]; snprintf(fallback,sizeof fallback,"%08x",(unsigned)p->id);
         if(!json_string(name,sizeof name,p->name[0]?p->name:fallback)) return -1;
-        unsigned sec=0; char path[160];
-        if(s.counting&&p->id==s.user) sec=s.seconds;
-        else if(s.day>0) {
-            state_path(path,sizeof path,p->id,s.day);
-            FILE *f=fopen(path,"r");
-            if(f) {
-                unsigned v,x; if(fscanf(f,"%u %u",&v,&x)==2&&v==1&&x<=172800) sec=x;
-                fclose(f);
-            }
-        }
-        k=snprintf(out+used,cap-used,"%s{\"id\":\"%08x\",\"name\":%s,\"seconds\":%u,\"limits\":[%d,%d,%d,%d,%d,%d,%d]}",
-           i?",":"",(unsigned)p->id,name,sec,p->m[0],p->m[1],p->m[2],p->m[3],p->m[4],p->m[5],p->m[6]);
+        unsigned sec;
+        played_seconds(&s,p->id,s.day,&sec);
+        int extension=s.day?read_extension(p->id,s.day):0;
+        if(extension<0) return -1;
+        int base=p->m[s.weekday];
+        int limit=base<0?-1:base*60+extension;
+        k=snprintf(out+used,cap-used,"%s{\"id\":\"%08x\",\"name\":%s,\"seconds\":%u,"
+           "\"limitSeconds\":%d,\"extensionSeconds\":%d,\"limits\":[%d,%d,%d,%d,%d,%d,%d]}",
+           i?",":"",(unsigned)p->id,name,sec,limit,extension,p->m[0],p->m[1],p->m[2],p->m[3],p->m[4],p->m[5],p->m[6]);
         if(k<0||(size_t)k>=cap-used) return -1;
         used+=(size_t)k;
     }
@@ -175,29 +216,21 @@ static int key_valid(const char *k) {
     return diff==0;
 }
 static int init_key(void) {
-    FILE *f=fopen(DATA_DIR "/web-token.txt","r");
-    if(f) {
-        char buf[80]={0};
-        int ok=fgets(buf,sizeof buf,f)!=NULL; fclose(f);
-        buf[strcspn(buf,"\r\n")]=0;
-        if(!ok||strlen(buf)!=64) return -1;
-        for(int i=0;i<64;i++) if(!isxdigit((unsigned char)buf[i])) return -1;
-        memcpy(web_key,buf,65); return 0;
-    }
-    if(errno!=ENOENT) return -1;
-    unsigned char r[32]; int fd=open("/dev/urandom",O_RDONLY);
-    if(fd<0) return -1;
-    size_t n=0;
-    while(n<sizeof r) {
-        ssize_t k=read(fd,r+n,sizeof r-n);
-        if(k<0&&errno==EINTR) continue;
-        if(k<=0) { close(fd); return -1; }
-        n+=(size_t)k;
-    }
-    close(fd);
-    for(int i=0;i<32;i++) snprintf(web_key+2*i,3,"%02x",(unsigned)r[i]);
-    char body[66]; snprintf(body,sizeof body,"%s\n",web_key);
-    return atomic_write(DATA_DIR "/web-token.txt",body);
+    web_key[0]=0;
+    FILE *f=fopen(DATA_DIR "/web-key.txt","r");
+    if(!f) return errno==ENOENT?0:-1;
+    char buf[68];
+    size_t len=fread(buf,1,sizeof buf-1,f);
+    int ok=feof(f)&&!ferror(f);
+    fclose(f);
+    if(!ok) return -1;
+    if(len&&buf[len-1]=='\n') len--;
+    if(len&&buf[len-1]=='\r') len--;
+    if(len!=64) return -1;
+    buf[len]=0;
+    if(strspn(buf,"0123456789abcdefABCDEF")!=64) return -1;
+    memcpy(web_key,buf,sizeof web_key);
+    return 0;
 }
 static int64_t web_ms(void) {
     struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&t)!=0) return -1;
@@ -225,7 +258,7 @@ static int send_all(int fd,const char *p,size_t n,int64_t deadline) {
 }
 static void respond(int fd,int code,const char *type,const char *body) {
     const char *reason=code==200?"OK":code==400?"Bad Request":code==401?"Unauthorized":
-        code==404?"Not Found":code==405?"Method Not Allowed":"Internal Server Error";
+        code==403?"Forbidden":code==404?"Not Found":code==409?"Conflict":"Internal Server Error";
     char hdr[1024]; size_t n=strlen(body);
     int k=snprintf(hdr,sizeof hdr,"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
         "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
@@ -239,9 +272,27 @@ static int ascii_eq(const char *a,const char *b) {
     while(*a&&*b) { if(tolower((unsigned char)*a++)!=tolower((unsigned char)*b++)) return 0; }
     return *a==*b;
 }
+static int local_peer(uint32_t ip) {
+    ip=ntohl(ip);
+    return (ip>>24)==10||(ip>>24)==127||(ip>>16)==0xc0a8||(ip>>20)==0xac1;
+}
+/* Avoid serving unauthenticated data to an arbitrary DNS name resolving to the PS5. */
+static int local_host(char *host) {
+    char *port=strchr(host,':');
+    if(port) {
+        *port++=0;
+        size_t n=strlen(port);
+        if(!n||n>5||strspn(port,"0123456789")!=n) return 0;
+    }
+    struct in_addr address;
+    return ascii_eq(host,"localhost")||
+        (inet_pton(AF_INET,host,&address)==1&&local_peer(address.s_addr));
+}
 static void handle_client(int fd) {
     char req[HTTP_MAX+1],method[8],path[128],version[16],key[96]={0};
-    size_t n=0,header_n=0,len=0; int has_len=0,has_key=0;
+    char *host=NULL;
+    size_t n=0,header_n=0,len=0;
+    int has_len=0,has_key=0,write_request=0;
     int64_t dl=web_ms()+3000;
     while(n<HTTP_MAX) {
         if(wait_socket(fd,POLLIN,dl)!=0) return;
@@ -273,20 +324,34 @@ static void handle_client(int fd) {
         else if(ascii_eq(line,"X-Playtime-Key")) {
             if(has_key++||strlen(v)>=sizeof key) goto bad;
             strcpy(key,v);
+        } else if(ascii_eq(line,"Host")) {
+            if(host) goto bad;
+            host=v;
+        } else if(ascii_eq(line,"X-Playtime-Request")) {
+            if(strcmp(v,"1")) goto bad;
+            write_request=1;
         }
         line=end+2;
     }
     if(!strcmp(method,"GET")&&!strcmp(path,"/")) {
         respond(fd,200,"text/html; charset=utf-8",web_page); return;
     }
-    if(!key_valid(key)) { respond(fd,401,"application/json","{\"error\":\"unauthorized\"}"); return; }
+    if(web_key[0]&&!key_valid(key)) {
+        respond(fd,401,"application/json","{\"error\":\"unauthorized\"}");
+        return;
+    }
+    if(!web_key[0]&&(!host||!local_host(host)||(!strcmp(method,"POST")&&!write_request))) {
+        respond(fd,403,"application/json","{\"error\":\"local_request_required\"}");
+        return;
+    }
     if(!strcmp(method,"GET")&&!strcmp(path,"/api/status")) {
         char *body=malloc(128*1024);
         if(body&&make_status(body,128*1024)==0) respond(fd,200,"application/json; charset=utf-8",body);
         else respond(fd,500,"application/json","{\"error\":\"status\"}");
         free(body); return;
     }
-    if(!strcmp(method,"POST")&&!strcmp(path,"/api/limits")) {
+    int is_extension=!strcmp(path,"/api/extend");
+    if(!strcmp(method,"POST")&&(is_extension||!strcmp(path,"/api/limits"))) {
         if(!has_len||!len||header_n+len>HTTP_MAX) goto bad;
         while(n<header_n+len) {
             if(wait_socket(fd,POLLIN,dl)!=0) return;
@@ -297,17 +362,24 @@ static void handle_client(int fd) {
             n+=(size_t)k;
         }
         req[header_n+len]=0;
-        int rc=update_schedule(req+header_n);
-        respond(fd,rc==0?200:rc==-2?400:500,"application/json",rc==0?"{\"ok\":true}":"{\"error\":\"schedule\"}");
+        if(is_extension) {
+            const char *error=extend_time(req+header_n,time(NULL));
+            if(!error) respond(fd,200,"application/json","{\"ok\":true}");
+            else {
+                int code=!strcmp(error,"storage")?500:!strcmp(error,"invalid_extension")?400:409;
+                char body[80];
+                snprintf(body,sizeof body,"{\"error\":\"%s\"}",error);
+                respond(fd,code,"application/json",body);
+            }
+        } else {
+            int rc=update_schedule(req+header_n);
+            respond(fd,rc==0?200:rc==-2?400:500,"application/json",rc==0?"{\"ok\":true}":"{\"error\":\"schedule\"}");
+        }
         return;
     }
     respond(fd,404,"application/json","{\"error\":\"not found\"}"); return;
 bad:
     respond(fd,400,"application/json","{\"error\":\"bad request\"}");
-}
-static int local_peer(uint32_t ip) {
-    ip=ntohl(ip);
-    return (ip>>24)==10||(ip>>24)==127||(ip>>16)==0xc0a8||(ip>>20)==0xac1;
 }
 static void *web_worker(void *unused) {
     (void)unused;

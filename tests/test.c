@@ -25,6 +25,13 @@ static void check_http(const char *request,const char *expected) {
     }
     close(sv[0]); buf[n]=0; assert(strstr(buf,expected));
 }
+static void post_request(const char *path,const char *headers,const char *body,const char *expected) {
+    char req[512];
+    int n=snprintf(req,sizeof req,"POST %s HTTP/1.1\r\nHost: 192.168.2.10:8788\r\n"
+        "Content-Length: %zu\r\n%s\r\n%s",path,strlen(body),headers,body);
+    assert(n>0&&(size_t)n<sizeof req);
+    check_http(req,expected);
+}
 int main(void) {
     assert(mkdir(DATA_DIR,0700)==0 || errno==EEXIST);
     assert(atomic_write(DATA_DIR "/limits.txt","00000001 60 60 60 60 60 120 -1\n")==0);
@@ -47,21 +54,62 @@ int main(void) {
     assert(limit_for(1,0)==3600 && limit_for(2,5)==2700);
     assert(update_schedule("00000002 30 30 30 30 30 45 1441")==-2);
     assert(limit_for(2,6)==2700);
-    web_publish(1,20261130,0,1,"PPSA12345",1,3600,1);
+    struct tm november={.tm_year=126,.tm_mon=10,.tm_mday=30,.tm_hour=12,.tm_isdst=-1};
+    time_t monday=mktime(&november);
+    assert(monday!=(time_t)-1);
+    web_publish(1,20261130,0,1,"PPSA12345",1,3905,1);
+    assert(extend_time("1 20261130 15",monday)==NULL);
+    assert(read_extension(1,20261130)==1205 && limit_for(1,0)==3600);
+    assert(read_extension(1,20261201)==0 && read_extension(2,20261130)==0);
+    assert(extend_time("1 20261201 15",monday)!=NULL);
+    assert(extend_time("1 20261130 -1",monday)!=NULL);
+    assert(extend_time("1 20261130 1440",monday)!=NULL);
+    assert(extend_time("3 20261130 15",monday)!=NULL);
+    assert(read_extension(1,20261130)==1205);
+    assert(load(&a,1,20261130,4805)==0 && a.seconds==3600 && a.mask==0);
+    a.seconds=4805;
+    assert(warn_if_needed(&a)==1 && toasts==3);
+    a.limit=MAX_EFFECTIVE_LIMIT;
+    assert(save(&a)==0 && load(&b,1,20261130,MAX_EFFECTIVE_LIMIT)==0 && b.limit==MAX_EFFECTIVE_LIMIT);
     char *json=malloc(128*1024); assert(json);
-    assert(make_status(json,128*1024)==0 && strstr(json,"\"seconds\":3600") && strstr(json,"00000002"));
+    assert(make_status(json,128*1024)==0 && strstr(json,"\"seconds\":3905") &&
+           strstr(json,"\"limitSeconds\":4805,\"extensionSeconds\":1205") && strstr(json,"00000002"));
     free(json);
-    assert(init_key()==0 && strlen(web_key)==64 && key_valid(web_key));
-    assert(!key_valid("invalid"));
+
+    const char *test_key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert(atomic_write(DATA_DIR "/web-token.txt",test_key)==0);
+    assert(init_key()==0 && !web_key[0]);
     check_http("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n","PS5 Playtime Control");
+    check_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n","\"seconds\":3905");
+    check_http("GET /api/status HTTP/1.1\r\nHost: external.example\r\n\r\n","403 Forbidden");
+
+    const char *body="00000002 20 20 20 20 20 20 20";
+    const char *write_header="X-Playtime-Request: 1\r\n";
+    post_request("/api/limits","",body,"403 Forbidden");
+    post_request("/api/limits",write_header,body,"200 OK");
+    assert(limit_for(2,0)==1200 && limit_for(1,0)==3600);
+
+    int weekday=0, today=calendar_day(time(NULL),&weekday);
+    assert(today && weekday>=0 && weekday<=6);
+    char extension_body[64];
+    snprintf(extension_body,sizeof extension_body,"00000002 %08d 15",today);
+    post_request("/api/extend",write_header,extension_body,"200 OK");
+    post_request("/api/extend",write_header,extension_body,"200 OK");
+    assert(read_extension(2,today)==1800 && limit_for(2,weekday)==1200);
+    post_request("/api/extend",write_header,"00000002 20010101 15","409 Conflict");
+    post_request("/api/extend",write_header,"00000002 20261130 0","400 Bad Request");
+
+    assert(atomic_write(DATA_DIR "/web-key.txt","invalid\n")==0 && init_key()==-1);
+    assert(atomic_write(DATA_DIR "/web-key.txt",test_key)==0 && init_key()==0 && key_valid(test_key));
+    assert(!key_valid("invalid"));
     check_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n","401 Unauthorized");
+    post_request("/api/extend",write_header,extension_body,"401 Unauthorized");
     char req[512];
     snprintf(req,sizeof req,"GET /api/status HTTP/1.1\r\nX-Playtime-Key: %s\r\n\r\n",web_key);
-    check_http(req,"\"seconds\":3600");
-    const char *body="00000002 20 20 20 20 20 20 20";
-    snprintf(req,sizeof req,"POST /api/limits HTTP/1.1\r\nX-Playtime-Key: %s\r\nContent-Length: %zu\r\n\r\n%s",web_key,strlen(body),body);
-    check_http(req,"200 OK");
-    assert(limit_for(2,0)==1200 && limit_for(1,0)==3600);
+    check_http(req,"\"seconds\":3905");
+    snprintf(req,sizeof req,"X-Playtime-Key: %s\r\n",test_key);
+    post_request("/api/extend",req,extension_body,"200 OK");
+    assert(read_extension(2,today)==2700);
     check_http("POST /api/limits HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n","400 Bad Request");
     puts("Host tests passed"); return 0;
 }
