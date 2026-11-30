@@ -1,0 +1,348 @@
+#ifndef PLAYTIME_WEB_H
+#define PLAYTIME_WEB_H
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+
+#include <ctype.h>
+#include "web_page.h"
+
+#ifndef WEB_PORT
+#define WEB_PORT 8788
+#endif
+#define MAX_PROFILES 128
+#define HTTP_MAX 8192
+typedef struct { uint32_t id; int m[7]; char name[96]; } profile_row;
+typedef struct {
+    uint32_t user; int day, weekday, game, counting;
+    unsigned seconds; char title[64];
+    size_t count; profile_row profiles[MAX_PROFILES];
+} web_snapshot;
+static web_snapshot snapshot;
+static pthread_mutex_t snapshot_lock=PTHREAD_MUTEX_INITIALIZER;
+static char web_key[65];
+static int web_fd=-1;
+static pthread_t web_thread;
+static int web_started;
+static int web_stop;
+extern int sceUserServiceGetUserName(uint32_t, char *, size_t);
+
+static int valid_id(uint32_t id) { return id!=0 && id!=UINT32_MAX; }
+static int parse_id(const char *str,uint32_t *id) {
+    size_t n=strlen(str);
+    if(n<1||n>8) return -1;
+    for(size_t i=0;i<n;i++) if(!isxdigit((unsigned char)str[i])) return -1;
+    *id=(uint32_t)strtoul(str,NULL,16);
+    return valid_id(*id)?0:-1;
+}
+static int parse_schedule(const char *line,profile_row *p) {
+    char id[16], extra; int m[7];
+    if(sscanf(line,"%15s %d %d %d %d %d %d %d %c",id,&m[0],&m[1],&m[2],
+             &m[3],&m[4],&m[5],&m[6],&extra)!=8||parse_id(id,&p->id)!=0) return -1;
+    for(int i=0;i<7;i++) if(m[i]<-1||m[i]>1440) return -1;
+    memcpy(p->m,m,sizeof m); return 0;
+}
+static profile_row *find_row(profile_row *rows,size_t *n,uint32_t id) {
+    for(size_t i=0;i<*n;i++) if(rows[i].id==id) return &rows[i];
+    if(*n>=MAX_PROFILES||!valid_id(id)) return NULL;
+    profile_row *p=&rows[(*n)++];
+    memset(p,0,sizeof *p); p->id=id;
+    for(int i=0;i<7;i++) p->m[i]=-1;
+    return p;
+}
+static int read_schedules(profile_row *rows,size_t *n) {
+    FILE *f=fopen(DIR "/limits.txt","r");
+    if(!f) return errno==ENOENT?0:-1;
+    char line[256]; int result=0;
+    while(fgets(line,sizeof line,f)) {
+        char *s=line; while(isspace((unsigned char)*s)) s++;
+        if(!*s||*s=='#') continue;
+        profile_row p={0};
+        if(parse_schedule(s,&p)!=0) { result=-1; break; }
+        profile_row *r=find_row(rows,n,p.id);
+        if(!r) { result=-1; break; }
+        memcpy(r->m,p.m,sizeof p.m);
+    }
+    if(ferror(f)) result=-1;
+    fclose(f); return result;
+}
+static int update_schedule(const char *body) {
+    profile_row p={0},rows[MAX_PROFILES]={0}; size_t n=0;
+    if(parse_schedule(body,&p)!=0) return -2;
+    if(read_schedules(rows,&n)!=0) return -1;
+    profile_row *r=find_row(rows,&n,p.id);
+    if(!r) return -1;
+    memcpy(r->m,p.m,sizeof p.m);
+    char buf[MAX_PROFILES*48+1]; size_t used=0;
+    for(size_t i=0;i<n;i++) {
+        r=&rows[i];
+        int k=snprintf(buf+used,sizeof buf-used,"%08x %d %d %d %d %d %d %d\n",
+            (unsigned)r->id,r->m[0],r->m[1],r->m[2],r->m[3],r->m[4],r->m[5],r->m[6]);
+        if(k<0||(size_t)k>=sizeof buf-used) return -1;
+        used+=(size_t)k;
+    }
+    return atomic_write(DIR "/limits.txt",buf);
+}
+/* Called by monitor only. All service calls stay on the monitor thread. */
+static void web_publish(uint32_t user,int day,int weekday,int game,const char *title,
+                        int counting,unsigned seconds,int scan) {
+    profile_row local[MAX_PROFILES]={0}; size_t n=0;
+    if(scan) {
+        playtime_dir_handle *d=opendir("/user/home");
+        if(d) {
+            struct dirent *e;
+            while((e=readdir(d))) {
+                uint32_t id;
+                if(strlen(e->d_name)==8&&parse_id(e->d_name,&id)==0) find_row(local,&n,id);
+            }
+            closedir(d);
+        }
+        if(valid_id(user)) find_row(local,&n,user);
+        for(size_t i=0;i<n;i++) {
+            char name[96]={0};
+            if(sceUserServiceGetUserName(local[i].id,name,sizeof name)==0) {
+                name[sizeof name-1]=0; snprintf(local[i].name,sizeof local[i].name,"%s",name);
+            }
+        }
+    }
+    pthread_mutex_lock(&snapshot_lock);
+    snapshot.user=user; snapshot.day=day; snapshot.weekday=weekday;
+    snapshot.game=game; snapshot.counting=counting; snapshot.seconds=seconds;
+    snprintf(snapshot.title,sizeof snapshot.title,"%s",title);
+    if(scan) { snapshot.count=n; memcpy(snapshot.profiles,local,n*sizeof *local); }
+    pthread_mutex_unlock(&snapshot_lock);
+}
+static size_t json_string(char *out,size_t cap,const char *s) {
+    size_t n=0;
+    if(cap<3) return 0;
+    out[n++]='"';
+    for(;*s;s++) {
+        unsigned char c=(unsigned char)*s;
+        if(c=='"'||c=='\\') {
+            if(n+3>=cap) return 0;
+            out[n++]='\\'; out[n++]=(char)c;
+        } else if(c<32) {
+            if(n+7>=cap) return 0;
+            snprintf(out+n,cap-n,"\\u%04x",(unsigned)c); n+=6;
+        } else {
+            if(n+2>=cap) return 0;
+            out[n++]=(char)c;
+        }
+    }
+    out[n++]='"'; out[n]=0; return n;
+}
+static int make_status(char *out,size_t cap) {
+    web_snapshot s;
+    pthread_mutex_lock(&snapshot_lock); s=snapshot; pthread_mutex_unlock(&snapshot_lock);
+    if(read_schedules(s.profiles,&s.count)!=0) return -1;
+    if(valid_id(s.user)) find_row(s.profiles,&s.count,s.user);
+    char title[400],date[24];
+    if(!json_string(title,sizeof title,s.title)) return -1;
+    snprintf(date,sizeof date,"%04d-%02d-%02d",s.day/10000,s.day/100%100,s.day%100);
+    int k=snprintf(out,cap,"{\"date\":\"%s\",\"weekday\":%d,\"active\":\"%08x\",\"game\":%s,\"title\":%s,\"profiles\":[",
+           date,s.weekday,(unsigned)s.user,s.game?"true":"false",title);
+    if(k<0||(size_t)k>=cap) return -1;
+    size_t used=(size_t)k;
+    for(size_t i=0;i<s.count;i++) {
+        profile_row *p=&s.profiles[i];
+        char name[600], fallback[16]; snprintf(fallback,sizeof fallback,"%08x",(unsigned)p->id);
+        if(!json_string(name,sizeof name,p->name[0]?p->name:fallback)) return -1;
+        unsigned sec=0; char path[160];
+        if(s.counting&&p->id==s.user) sec=s.seconds;
+        else if(s.day>0) {
+            state_path(path,sizeof path,p->id,s.day);
+            FILE *f=fopen(path,"r");
+            if(f) {
+                unsigned v,x; if(fscanf(f,"%u %u",&v,&x)==2&&v==1&&x<=172800) sec=x;
+                fclose(f);
+            }
+        }
+        k=snprintf(out+used,cap-used,"%s{\"id\":\"%08x\",\"name\":%s,\"seconds\":%u,\"limits\":[%d,%d,%d,%d,%d,%d,%d]}",
+           i?",":"",(unsigned)p->id,name,sec,p->m[0],p->m[1],p->m[2],p->m[3],p->m[4],p->m[5],p->m[6]);
+        if(k<0||(size_t)k>=cap-used) return -1;
+        used+=(size_t)k;
+    }
+    if(cap-used<3) return -1;
+    memcpy(out+used,"]}",3); return 0;
+}
+static int key_valid(const char *k) {
+    if(strlen(k)!=64) return 0;
+    unsigned diff=0;
+    for(size_t i=0;i<64;i++) diff|=(unsigned char)k[i]^(unsigned char)web_key[i];
+    return diff==0;
+}
+static int init_key(void) {
+    FILE *f=fopen(DIR "/web-token.txt","r");
+    if(f) {
+        char buf[80]={0};
+        int ok=fgets(buf,sizeof buf,f)!=NULL; fclose(f);
+        buf[strcspn(buf,"\r\n")]=0;
+        if(!ok||strlen(buf)!=64) return -1;
+        for(int i=0;i<64;i++) if(!isxdigit((unsigned char)buf[i])) return -1;
+        memcpy(web_key,buf,65); return 0;
+    }
+    if(errno!=ENOENT) return -1;
+    unsigned char r[32]; int fd=open("/dev/urandom",O_RDONLY);
+    if(fd<0) return -1;
+    size_t n=0;
+    while(n<sizeof r) {
+        ssize_t k=read(fd,r+n,sizeof r-n);
+        if(k<0&&errno==EINTR) continue;
+        if(k<=0) { close(fd); return -1; }
+        n+=(size_t)k;
+    }
+    close(fd);
+    for(int i=0;i<32;i++) snprintf(web_key+2*i,3,"%02x",(unsigned)r[i]);
+    char body[66]; snprintf(body,sizeof body,"%s\n",web_key);
+    return atomic_write(DIR "/web-token.txt",body);
+}
+static int64_t web_ms(void) {
+    struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&t)!=0) return -1;
+    return (int64_t)t.tv_sec*1000+t.tv_nsec/1000000;
+}
+static int wait_socket(int fd,short ev,int64_t deadline) {
+    for(;;) {
+        int64_t now=web_ms(),remaining=deadline-now;
+        if(now<0||remaining<=0) return -1;
+        struct pollfd p={.fd=fd,.events=ev};
+        int rc=poll(&p,1,(int)remaining);
+        if(rc<0&&errno==EINTR) continue;
+        return rc>0&&(p.revents&ev)?0:-1;
+    }
+}
+static int send_all(int fd,const char *p,size_t n,int64_t deadline) {
+    while(n) {
+        if(wait_socket(fd,POLLOUT,deadline)!=0) return -1;
+        ssize_t k=send(fd,p,n,0);
+        if(k<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)) continue;
+        if(k<=0) return -1;
+        p+=k;n-=(size_t)k;
+    }
+    return 0;
+}
+static void respond(int fd,int code,const char *type,const char *body) {
+    const char *reason=code==200?"OK":code==400?"Bad Request":code==401?"Unauthorized":
+        code==404?"Not Found":code==405?"Method Not Allowed":"Internal Server Error";
+    char hdr[512]; size_t n=strlen(body);
+    int k=snprintf(hdr,sizeof hdr,"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+        "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\n\r\n",
+        code,reason,type,n);
+    int64_t dl=web_ms()+3000;
+    if(k>0&&(size_t)k<sizeof hdr&&send_all(fd,hdr,(size_t)k,dl)==0) send_all(fd,body,n,dl);
+}
+static int ascii_eq(const char *a,const char *b) {
+    while(*a&&*b) { if(tolower((unsigned char)*a++)!=tolower((unsigned char)*b++)) return 0; }
+    return *a==*b;
+}
+static void handle_client(int fd) {
+    char req[HTTP_MAX+1],method[8],path[128],version[16],key[96]={0};
+    size_t n=0,header_n=0,len=0; int has_len=0,has_key=0;
+    int64_t dl=web_ms()+3000;
+    while(n<HTTP_MAX) {
+        if(wait_socket(fd,POLLIN,dl)!=0) return;
+        ssize_t k=recv(fd,req+n,HTTP_MAX-n,0);
+        if(k<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)) continue;
+        if(k<=0) return;
+        if(memchr(req+n,0,(size_t)k)) goto bad;
+        n+=(size_t)k; req[n]=0;
+        char *end=strstr(req,"\r\n\r\n");
+        if(end) { header_n=(size_t)(end-req)+4; break; }
+    }
+    if(!header_n) goto bad;
+    char *line=strstr(req,"\r\n");
+    if(!line) goto bad;
+    *line=0; char extra;
+    if(sscanf(req,"%7s %127s %15s %c",method,path,version,&extra)!=3||
+       (strcmp(version,"HTTP/1.1")&&strcmp(version,"HTTP/1.0"))) goto bad;
+    line+=2;
+    while(line<req+header_n-2) {
+        char *end=strstr(line,"\r\n"); if(!end) goto bad;
+        *end=0;
+        char *colon=strchr(line,':'); if(!colon) goto bad;
+        *colon=0; char *v=colon+1; while(*v==' '||*v=='\t') v++;
+        if(ascii_eq(line,"Content-Length")) {
+            if(has_len++||!*v) goto bad;
+            for(char *p=v;*p;p++) { if(*p<'0'||*p>'9'||len>HTTP_MAX) goto bad; len=len*10+(size_t)(*p-'0'); }
+            if(len>256) goto bad;
+        } else if(ascii_eq(line,"Transfer-Encoding")) goto bad;
+        else if(ascii_eq(line,"X-Playtime-Key")) {
+            if(has_key++||strlen(v)>=sizeof key) goto bad;
+            strcpy(key,v);
+        }
+        line=end+2;
+    }
+    if(!strcmp(method,"GET")&&!strcmp(path,"/")) {
+        respond(fd,200,"text/html; charset=utf-8",web_page); return;
+    }
+    if(!key_valid(key)) { respond(fd,401,"application/json","{\"error\":\"unauthorized\"}"); return; }
+    if(!strcmp(method,"GET")&&!strcmp(path,"/api/status")) {
+        char *body=malloc(128*1024);
+        if(body&&make_status(body,128*1024)==0) respond(fd,200,"application/json; charset=utf-8",body);
+        else respond(fd,500,"application/json","{\"error\":\"status\"}");
+        free(body); return;
+    }
+    if(!strcmp(method,"POST")&&!strcmp(path,"/api/limits")) {
+        if(!has_len||!len||header_n+len>HTTP_MAX) goto bad;
+        while(n<header_n+len) {
+            if(wait_socket(fd,POLLIN,dl)!=0) return;
+            ssize_t k=recv(fd,req+n,header_n+len-n,0);
+            if(k<0&&(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK)) continue;
+            if(k<=0) return;
+            if(memchr(req+n,0,(size_t)k)) goto bad;
+            n+=(size_t)k;
+        }
+        req[header_n+len]=0;
+        int rc=update_schedule(req+header_n);
+        respond(fd,rc==0?200:rc==-2?400:500,"application/json",rc==0?"{\"ok\":true}":"{\"error\":\"schedule\"}");
+        return;
+    }
+    respond(fd,404,"application/json","{\"error\":\"not found\"}"); return;
+bad:
+    respond(fd,400,"application/json","{\"error\":\"bad request\"}");
+}
+static int local_peer(uint32_t ip) {
+    ip=ntohl(ip);
+    return (ip>>24)==10||(ip>>24)==127||(ip>>16)==0xc0a8||(ip>>20)==0xac1;
+}
+static void *web_worker(void *unused) {
+    (void)unused;
+    for(;;) {
+        pthread_mutex_lock(&snapshot_lock); int quit=web_stop; pthread_mutex_unlock(&snapshot_lock);
+        if(quit) break;
+        if(wait_socket(web_fd,POLLIN,web_ms()+500)!=0) continue;
+        struct sockaddr_in addr; socklen_t alen=sizeof addr;
+        int fd=accept(web_fd,(struct sockaddr*)&addr,&alen);
+        if(fd<0) continue;
+        int flags=fcntl(fd,F_GETFL,0);
+        if(local_peer(addr.sin_addr.s_addr)&&flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0) handle_client(fd);
+        close(fd);
+    }
+    return NULL;
+}
+static int web_start(void) {
+    if(init_key()!=0) return -1;
+    web_fd=socket(AF_INET,SOCK_STREAM,0);
+    if(web_fd<0) return -1;
+    int one=1,flags=fcntl(web_fd,F_GETFL,0);
+    setsockopt(web_fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
+    struct sockaddr_in a={0};
+    a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(WEB_PORT);
+    if(flags<0||fcntl(web_fd,F_SETFL,flags|O_NONBLOCK)!=0||
+       bind(web_fd,(struct sockaddr*)&a,sizeof a)!=0||listen(web_fd,8)!=0||
+       pthread_create(&web_thread,NULL,web_worker,NULL)!=0) {
+        close(web_fd);web_fd=-1;return -1;
+    }
+    web_started=1;
+    return 0;
+}
+static void web_shutdown(void) {
+    if(!web_started) return;
+    pthread_mutex_lock(&snapshot_lock); web_stop=1; pthread_mutex_unlock(&snapshot_lock);
+    pthread_join(web_thread,NULL);
+    close(web_fd); web_fd=-1; web_started=0;
+}
+#endif
