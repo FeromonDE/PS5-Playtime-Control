@@ -12,6 +12,19 @@ int sceLncUtilGetAppTitleId(int a,char *t) { (void)a; strcpy(t,"PPSA12345"); ret
 int sceKernelSendNotificationRequest(int a,void *b,size_t c,int d) {
     (void)a;(void)b;(void)c;(void)d; toasts++; return 0;
 }
+static void check_http(const char *request,const char *expected) {
+    int sv[2]; assert(socketpair(AF_UNIX,SOCK_STREAM,0,sv)==0);
+    assert(send(sv[0],request,strlen(request),0)==(ssize_t)strlen(request));
+    handle_client(sv[1]); close(sv[1]);
+    char buf[65536]; size_t n=0;
+    while(n<sizeof buf-1) {
+        ssize_t k=recv(sv[0],buf+n,sizeof buf-1-n,0);
+        if(k<0&&errno==EINTR) continue;
+        if(k<=0) break;
+        n+=(size_t)k;
+    }
+    close(sv[0]); buf[n]=0; assert(strstr(buf,expected));
+}
 int main(void) {
     assert(mkdir(DATA_DIR,0700)==0 || errno==EEXIST);
     assert(atomic_write(DATA_DIR "/limits.txt","00000001 60 60 60 60 60 120 -1\n")==0);
@@ -40,5 +53,15 @@ int main(void) {
     free(json);
     assert(init_key()==0 && strlen(web_key)==64 && key_valid(web_key));
     assert(!key_valid("invalid"));
+    check_http("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n","PS5 Playtime Control");
+    check_http("GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n","401 Unauthorized");
+    char req[512];
+    snprintf(req,sizeof req,"GET /api/status HTTP/1.1\r\nX-Playtime-Key: %s\r\n\r\n",web_key);
+    check_http(req,"\"seconds\":3600");
+    const char *body="00000002 20 20 20 20 20 20 20";
+    snprintf(req,sizeof req,"POST /api/limits HTTP/1.1\r\nX-Playtime-Key: %s\r\nContent-Length: %zu\r\n\r\n%s",web_key,strlen(body),body);
+    check_http(req,"200 OK");
+    assert(limit_for(2,0)==1200 && limit_for(1,0)==3600);
+    check_http("POST /api/limits HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n","400 Bad Request");
     puts("Host tests passed"); return 0;
 }
