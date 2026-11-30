@@ -1,0 +1,33 @@
+#include <assert.h>
+#define DIR "./test-state"
+#define main payload_main
+#include "../src/main.c"
+#undef main
+static int toasts;
+int sceUserServiceInitialize(void *p) { (void)p; return 0; }
+int sceUserServiceGetForegroundUser(uint32_t *u) { *u=1; return 0; }
+int sceSystemServiceGetAppIdOfRunningBigApp(void) { return 1; }
+int sceLncUtilGetAppTitleId(int a,char *t) { (void)a; strcpy(t,"PPSA12345"); return 0; }
+int sceKernelSendNotificationRequest(int a,void *b,size_t c,int d) {
+    (void)a;(void)b;(void)c;(void)d; toasts++; return 0;
+}
+int main(void) {
+    assert(mkdir(DIR,0700)==0 || errno==EEXIST);
+    assert(atomic_write(DIR "/limits.txt","00000001 60 60 60 60 60 120 -1\n")==0);
+    assert(limit_for(1,0)==3600 && limit_for(1,5)==7200);
+    assert(limit_for(1,6)==-1 && limit_for(2,0)==-1);
+    counter a={0},b={0};
+    assert(load(&a,1,20261130,3600)==0);
+    a.seconds=2700;
+    assert(warn_if_needed(&a)==1 && toasts==1);
+    assert(warn_if_needed(&a)==0);
+    assert(load(&b,1,20261130,3600)==0 && b.seconds==2700 && b.mask==1);
+    b.seconds=3600;
+    assert(warn_if_needed(&b)==1 && toasts==2 && b.mask==15);
+    assert(warn_if_needed(&b)==0);
+    assert(load(&a,1,20261201,3600)==0 && a.seconds==0 && a.mask==0);
+    assert(load(&a,2,20261130,3600)==0 && a.seconds==0);
+    assert(load(&a,1,20261130,7200)==0 && a.seconds==3600 && a.mask==0);
+    char title[64]; assert(is_game(1,title)==1 && is_game(0,title)==0);
+    puts("Host tests passed"); return 0;
+}
