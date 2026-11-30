@@ -139,7 +139,7 @@ static int make_status(char *out,size_t cap) {
     pthread_mutex_lock(&snapshot_lock); s=snapshot; pthread_mutex_unlock(&snapshot_lock);
     if(read_schedules(s.profiles,&s.count)!=0) return -1;
     if(valid_id(s.user)) find_row(s.profiles,&s.count,s.user);
-    char title[400],date[24];
+    char title[400],date[64];
     if(!json_string(title,sizeof title,s.title)) return -1;
     snprintf(date,sizeof date,"%04d-%02d-%02d",s.day/10000,s.day/100%100,s.day%100);
     int k=snprintf(out,cap,"{\"date\":\"%s\",\"weekday\":%d,\"active\":\"%08x\",\"game\":%s,\"title\":%s,\"profiles\":[",
