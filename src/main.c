@@ -10,8 +10,8 @@
 #include <signal.h>
 #include <errno.h>
 
-#ifndef DIR
-#define DIR "/data/ps5-playtime-control"
+#ifndef DATA_DIR
+#define DATA_DIR "/data/ps5-playtime-control"
 #endif
 #define PERIOD 2
 #define CHECKPOINT 30
@@ -41,7 +41,7 @@ static int atomic_write(const char *path,const char *body) {
     unlink(tmp); return -1;
 }
 static void state_path(char *out,size_t len,uint32_t u,int d) {
-    snprintf(out,len,DIR "/%08x-%08d.state",(unsigned)u,d);
+    snprintf(out,len,DATA_DIR "/%08x-%08d.state",(unsigned)u,d);
 }
 static int save(const counter *s) {
     char path[160],body[128];
@@ -62,7 +62,7 @@ static int load(counter *s,uint32_t u,int day,int limit) {
     return 0;
 }
 static int limit_for(uint32_t user,int weekday) {
-    FILE *f=fopen(DIR "/limits.txt","r");
+    FILE *f=fopen(DATA_DIR "/limits.txt","r");
     if(!f) return -1;
     char line[256]; int result=-1;
     while(fgets(line,sizeof line,f)) {
@@ -77,7 +77,7 @@ static int limit_for(uint32_t user,int weekday) {
     fclose(f); return result;
 }
 static void configure_tz(void) {
-    FILE *f=fopen(DIR "/timezone.txt","r");
+    FILE *f=fopen(DATA_DIR "/timezone.txt","r");
     char buf[128];
     if(f) {
         if(fgets(buf,sizeof buf,f)) {
@@ -119,15 +119,21 @@ static int warn_if_needed(counter *s) {
     }
     return 0;
 }
+#include "web.h"
+
 int main(void) {
-    if(mkdir(DIR,0700)!=0 && errno!=EEXIST) return 1;
-    int lock=open(DIR "/lock",O_CREAT|O_RDWR,0600);
+    if(mkdir(DATA_DIR,0700)!=0 && errno!=EEXIST) return 1;
+    int lock=open(DATA_DIR "/lock",O_CREAT|O_RDWR,0600);
     if(lock<0||flock(lock,LOCK_EX|LOCK_NB)!=0) return 1;
-    signal(SIGINT,on_signal); signal(SIGTERM,on_signal);
+    signal(SIGINT,on_signal); signal(SIGTERM,on_signal); signal(SIGPIPE,SIG_IGN);
+    umask(0077);
     configure_tz();
     int init=sceUserServiceInitialize(NULL);
-    printf("PS5 Playtime Control 0.1.0, user service init=%08x\n",(unsigned)init);
+    printf("PS5 Playtime Control 0.2.0, user service init=%08x\n",(unsigned)init);
+    if(web_start()==0) printf("Web interface: port %d\n",WEB_PORT);
+    else fprintf(stderr,"Web interface unavailable; continuing monitor\n");
     counter s={0}; int active=0, last_app=0, dirty=0;
+    time_t last_scan=0;
     uint32_t last_user=0;
     struct timespec prev={0}; time_t prevwall=0;
     while(!stop) {
@@ -146,7 +152,7 @@ int main(void) {
         if(user!=last_user||app!=last_app||!prevwall) {
             snprintf(status,sizeof status,"user=%08x user_rc=%08x app=%d title=%s day=%d\n",
                      (unsigned)user,(unsigned)user_rc,app,title,day);
-            printf("%s",status); atomic_write(DIR "/status.txt",status);
+            printf("%s",status); atomic_write(DATA_DIR "/status.txt",status);
         }
         double delta=(double)(now.tv_sec-prev.tv_sec)+(now.tv_nsec-prev.tv_nsec)/1e9;
         double wd=difftime(wall,prevwall);
@@ -172,10 +178,14 @@ int main(void) {
             }
             if(warn_if_needed(&s)<0) fprintf(stderr,"notification or state write failed\n");
         }
+        int scan=!last_scan||user!=last_user||difftime(wall,last_scan)>=30||wall<last_scan;
+        web_publish(user_rc==0?user:0,day,date_ok?(t.tm_wday+6)%7:0,game,title,active,active?s.seconds:0,scan);
+        if(scan) last_scan=wall;
         last_user=user; last_app=app; prev=now; prevwall=wall;
         sleep(PERIOD);
     }
     if(active && save(&s)!=0) perror("final checkpoint");
+    web_shutdown();
     close(lock);
     return 0;
 }
