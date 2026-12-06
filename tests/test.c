@@ -1,9 +1,31 @@
 #include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <sys/socket.h>
+#include <time.h>
+
+static uint16_t test_port;
+static atomic_int listener_attempts, wall_offset;
+static int tracked_socket(int domain,int type,int protocol) {
+    atomic_fetch_add(&listener_attempts,1);
+    return socket(domain,type,protocol);
+}
+static time_t test_time(time_t *out) {
+    time_t wall=time(NULL)+atomic_load(&wall_offset);
+    if(out) *out=wall;
+    return wall;
+}
+
 #define DATA_DIR "./test-state"
 #define METADATA_ROOT "./test-metadata"
+#define WEB_PORT test_port
+#define socket tracked_socket
+#define time test_time
 #define main payload_main
 #include "../src/main.c"
 #undef main
+#undef time
+#undef socket
 static int toasts;
 int sceUserServiceInitialize(void *p) { (void)p; return 0; }
 int sceUserServiceGetUserName(uint32_t u,char *name,size_t n) {
@@ -68,6 +90,60 @@ static void check_game_names(void) {
     assert(!strcmp(name,"Demo Game"));
     read_game_name("PPSA99999",name);
     assert(!name[0]);
+}
+static void wait_for_listener_attempt(int count) {
+    int64_t deadline=web_ms()+5000;
+    while(atomic_load(&listener_attempts)<count&&web_ms()<deadline) usleep(20000);
+    assert(atomic_load(&listener_attempts)>=count);
+}
+static void check_tcp_listener(const struct sockaddr_in *address) {
+    int64_t deadline=web_ms()+5000;
+    int fd=-1;
+    while(web_ms()<deadline) {
+        fd=socket(AF_INET,SOCK_STREAM,0);
+        assert(fd>=0);
+        if(connect(fd,(const struct sockaddr *)address,sizeof *address)==0) break;
+        close(fd);
+        fd=-1;
+        usleep(20000);
+    }
+    assert(fd>=0);
+    const char request[]="GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert(send(fd,request,sizeof request-1,0)==sizeof request-1);
+    char response[256]={0};
+    size_t used=0;
+    deadline=web_ms()+3000;
+    while(!strchr(response,'\n')&&used<sizeof response-1) {
+        assert(wait_socket(fd,POLLIN,deadline)==0);
+        ssize_t n=recv(fd,response+used,sizeof response-1-used,0);
+        assert(n>0);
+        used+=(size_t)n;
+    }
+    assert(strstr(response,"401 Unauthorized"));
+    close(fd);
+}
+static void check_web_recovery(void) {
+    struct sockaddr_in address={.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    socklen_t address_size=sizeof address;
+    int blocker=socket(AF_INET,SOCK_STREAM,0);
+    assert(blocker>=0);
+    assert(bind(blocker,(struct sockaddr *)&address,sizeof address)==0);
+    assert(getsockname(blocker,(struct sockaddr *)&address,&address_size)==0);
+    assert(listen(blocker,1)==0);
+    test_port=ntohs(address.sin_port);
+
+    assert(web_start()==0);
+    /* Two failed attempts while the port is occupied prove that binding is retried. */
+    wait_for_listener_attempt(2);
+    close(blocker);
+    check_tcp_listener(&address);
+
+    int previous_attempts=atomic_load(&listener_attempts);
+    atomic_store(&wall_offset,WEB_RESUME_GAP_MS/1000+5);
+    wait_for_listener_attempt(previous_attempts+1);
+    check_tcp_listener(&address);
+    web_shutdown();
+    atomic_store(&wall_offset,0);
 }
 int main(void) {
     check_game_names();
@@ -150,5 +226,6 @@ int main(void) {
     post_request("/api/extend",req,extension_body,"200 OK");
     assert(read_extension(2,today)==2700);
     check_http("POST /api/limits HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n","400 Bad Request");
+    check_web_recovery();
     puts("Host tests passed"); return 0;
 }

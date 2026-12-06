@@ -2,11 +2,13 @@
 
 Experimental notification-only playtime monitor for local PS5 profiles. Target: firmware 13.20, already running a compatible ELF loader. No PSN, patches, game termination, profile locking or system database writes. Not yet tested on a console.
 
-## Web interface (0.3.1)
+## Web interface (0.3.2)
 
 Open `http://PS5-IP:8788/` using the console's private IPv4 address. By default the dashboard opens directly and anyone on the home LAN who can reach it can change limits and grant extra time. Use the listener only on a trusted LAN. HTTP is unencrypted.
 
 Use the language selector to switch between Russian and German. The dashboard starts in German when the browser's preferred language is German and in Russian otherwise. The selector remembers your choice in that browser.
+
+The web server reopens its TCP listener after a rest-mode pause or a socket error. If the network is not ready, it retries in the background. This recovery requires the existing loader to keep the payload process alive through rest mode.
 
 To enable optional key protection, put a single 64-character hexadecimal key in `/data/ps5-playtime-control/web-key.txt` and restart the payload. You can reuse the key from version 0.2 by renaming `web-token.txt` to `web-key.txt`. To return to direct access, remove `web-key.txt` and restart. The key is entered only when protection is enabled.
 

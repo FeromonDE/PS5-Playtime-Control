@@ -15,6 +15,8 @@
 #endif
 #define MAX_PROFILES 128
 #define HTTP_MAX 8192
+#define WEB_POLL_MS 500
+#define WEB_RESUME_GAP_MS 8000
 typedef struct { uint32_t id; int m[7]; char name[96]; } profile_row;
 typedef struct {
     uint32_t user; int day, weekday, game, counting;
@@ -24,7 +26,6 @@ typedef struct {
 static web_snapshot snapshot;
 static pthread_mutex_t snapshot_lock=PTHREAD_MUTEX_INITIALIZER;
 static char web_key[65];
-static int web_fd=-1;
 static pthread_t web_thread;
 static int web_started;
 static int web_stop;
@@ -390,34 +391,83 @@ static void handle_client(int fd) {
 bad:
     respond(fd,400,"application/json","{\"error\":\"bad request\"}");
 }
-static void *web_worker(void *unused) {
-    (void)unused;
-    for(;;) {
-        pthread_mutex_lock(&snapshot_lock); int quit=web_stop; pthread_mutex_unlock(&snapshot_lock);
-        if(quit) break;
-        if(wait_socket(web_fd,POLLIN,web_ms()+500)!=0) continue;
-        struct sockaddr_in addr; socklen_t alen=sizeof addr;
-        int fd=accept(web_fd,(struct sockaddr*)&addr,&alen);
-        if(fd<0) continue;
+static int web_stopping(void) {
+    pthread_mutex_lock(&snapshot_lock);
+    int quit=web_stop;
+    pthread_mutex_unlock(&snapshot_lock);
+    return quit;
+}
+static int web_listen(void) {
+    int fd=socket(AF_INET,SOCK_STREAM,0);
+    if(fd<0) return -1;
+    int one=1,flags=fcntl(fd,F_GETFL,0);
+    struct sockaddr_in a={0};
+    a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(WEB_PORT);
+    if(flags<0||fcntl(fd,F_SETFL,flags|O_NONBLOCK)!=0||
+       setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one)!=0||
+       bind(fd,(struct sockaddr*)&a,sizeof a)!=0||listen(fd,8)!=0) {
+        int error=errno;
+        close(fd);
+        errno=error;
+        return -1;
+    }
+    return fd;
+}
+static void web_serve(int listener) {
+    int64_t previous_ms=web_ms();
+    time_t previous_wall=time(NULL);
+    while(!web_stopping()) {
+        struct pollfd p={.fd=listener,.events=POLLIN};
+        int ready=poll(&p,1,WEB_POLL_MS);
+        int error=errno;
+        int64_t now_ms=web_ms();
+        time_t now_wall=time(NULL);
+        /* Wall time also detects a pause when the monotonic clock stops in rest mode. */
+        if((previous_ms>=0&&now_ms>=0&&(now_ms<previous_ms||now_ms-previous_ms>WEB_RESUME_GAP_MS))||
+           (previous_wall!=(time_t)-1&&now_wall!=(time_t)-1&&
+            (now_wall<previous_wall||difftime(now_wall,previous_wall)>WEB_RESUME_GAP_MS/1000))) return;
+        previous_ms=now_ms;
+        previous_wall=now_wall;
+        if((ready<0&&error!=EINTR)||(p.revents&(POLLERR|POLLHUP|POLLNVAL))) return;
+        if(ready<=0||!(p.revents&POLLIN)) continue;
+
+        struct sockaddr_in addr;
+        socklen_t alen=sizeof addr;
+        int fd=accept(listener,(struct sockaddr*)&addr,&alen);
+        if(fd<0) {
+            if(errno==EINTR||errno==EAGAIN||errno==EWOULDBLOCK||errno==ECONNABORTED) continue;
+            return;
+        }
         int flags=fcntl(fd,F_GETFL,0);
         if(local_peer(addr.sin_addr.s_addr)&&flags>=0&&fcntl(fd,F_SETFL,flags|O_NONBLOCK)==0) handle_client(fd);
         close(fd);
+    }
+}
+static void *web_worker(void *unused) {
+    (void)unused;
+    int last_error=0;
+    while(!web_stopping()) {
+        int fd=web_listen();
+        if(fd<0) {
+            if(errno!=last_error) {
+                last_error=errno;
+                perror("Web listener unavailable, retrying");
+            }
+        } else {
+            last_error=0;
+            printf("Web interface: port %d\n",WEB_PORT);
+            web_serve(fd);
+            close(fd);
+            if(!web_stopping()) puts("Web listener interrupted, reopening");
+        }
+        if(!web_stopping()) sleep(1);
     }
     return NULL;
 }
 static int web_start(void) {
     if(init_key()!=0) return -1;
-    web_fd=socket(AF_INET,SOCK_STREAM,0);
-    if(web_fd<0) return -1;
-    int one=1,flags=fcntl(web_fd,F_GETFL,0);
-    setsockopt(web_fd,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-    struct sockaddr_in a={0};
-    a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_ANY);a.sin_port=htons(WEB_PORT);
-    if(flags<0||fcntl(web_fd,F_SETFL,flags|O_NONBLOCK)!=0||
-       bind(web_fd,(struct sockaddr*)&a,sizeof a)!=0||listen(web_fd,8)!=0||
-       pthread_create(&web_thread,NULL,web_worker,NULL)!=0) {
-        close(web_fd);web_fd=-1;return -1;
-    }
+    web_stop=0;
+    if(pthread_create(&web_thread,NULL,web_worker,NULL)!=0) return -1;
     web_started=1;
     return 0;
 }
@@ -425,6 +475,6 @@ static void web_shutdown(void) {
     if(!web_started) return;
     pthread_mutex_lock(&snapshot_lock); web_stop=1; pthread_mutex_unlock(&snapshot_lock);
     pthread_join(web_thread,NULL);
-    close(web_fd); web_fd=-1; web_started=0;
+    web_started=0;
 }
 #endif

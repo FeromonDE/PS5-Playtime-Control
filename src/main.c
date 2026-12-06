@@ -160,9 +160,8 @@ int main(void) {
     umask(0077);
     configure_tz();
     int init=sceUserServiceInitialize(NULL);
-    printf("PS5 Playtime Control 0.3.1, user service init=%08x\n",(unsigned)init);
-    if(web_start()==0) printf("Web interface: port %d\n",WEB_PORT);
-    else fprintf(stderr,"Web interface unavailable; continuing monitor\n");
+    printf("PS5 Playtime Control 0.3.2, user service init=%08x\n",(unsigned)init);
+    if(web_start()!=0) fprintf(stderr,"Web interface unavailable; continuing monitor\n");
     counter s={0}; int active=0, last_app=0, dirty=0;
     time_t last_scan=0;
     char last_title_id[64]={0},game_name[GAME_NAME_SIZE]={0};
@@ -170,7 +169,11 @@ int main(void) {
     struct timespec prev={0}; time_t prevwall=0;
     while(!stop) {
         struct timespec now;
-        if(clock_gettime(CLOCK_MONOTONIC,&now)!=0) break;
+        if(clock_gettime(CLOCK_MONOTONIC,&now)!=0) {
+            prevwall=0;
+            sleep(PERIOD);
+            continue;
+        }
         time_t wall=time(NULL);
         int weekday=0;
         int day=calendar_day(wall,&weekday);
@@ -192,25 +195,27 @@ int main(void) {
         }
         double delta=(double)(now.tv_sec-prev.tv_sec)+(now.tv_nsec-prev.tv_nsec)/1e9;
         double wd=difftime(wall,prevwall);
-        int same=active&&game&&limit>=0&&s.user==user&&s.day==day&&last_app==app;
-        if(same&&delta>=0&&delta<=PERIOD+3&&wd>=0&&wd<=PERIOD+3) {
+        int tracking=game&&limit>=0;
+        int current=active&&tracking&&s.user==user&&s.day==day;
+        if(current&&last_user==user&&last_app==app&&prevwall>0&&
+           delta>=0&&delta<=PERIOD+3&&wd>=0&&wd<=PERIOD+3) {
             unsigned inc=(unsigned)(delta+0.5);
             if(s.seconds+inc<=172800) { s.seconds+=inc; dirty+=(int)inc; }
         }
-        if(active&&(!game||limit<0||s.user!=user||s.day!=day)) {
-            if(save(&s)!=0) { perror("save state"); break; }
-            active=0; dirty=0;
+        if(active&&!current) {
+            if(save(&s)==0) { active=0; dirty=0; }
+            else perror("save state");
         }
-        if(!active&&game&&limit>=0) {
-            if(load(&s,user,day,limit)!=0) { perror("load state"); break; }
-            active=1;
+        if(!active&&tracking) {
+            if(load(&s,user,day,limit)==0) { active=1; current=1; }
+            else fprintf(stderr,"Unable to read playtime state; will retry\n");
         }
-        if(active) {
+        if(current) {
             if(last_app!=app && dirty>0) dirty=CHECKPOINT;
             if(s.limit!=limit) { s.limit=limit; s.mask=0; dirty=CHECKPOINT; }
             if(dirty>=CHECKPOINT) {
-                if(save(&s)!=0) { perror("checkpoint"); break; }
-                dirty=0;
+                if(save(&s)==0) dirty=0;
+                else perror("checkpoint");
             }
             if(warn_if_needed(&s)<0) fprintf(stderr,"notification or state write failed\n");
         }
@@ -223,7 +228,7 @@ int main(void) {
             snprintf(last_title_id,sizeof last_title_id,"%s",title_id);
         }
         web_publish(user_rc==0?user:0,day,weekday,game,title_id,game_name,
-                    active,active?s.seconds:0,scan);
+                    current,current?s.seconds:0,scan);
         if(scan) last_scan=wall;
         last_user=user; last_app=app; prev=now; prevwall=wall;
         sleep(PERIOD);
