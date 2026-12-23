@@ -1,8 +1,8 @@
 # PS5 Playtime Control
 
-Experimental notification-only playtime monitor for local PS5 profiles. Target: firmware 13.20, already running a compatible ELF loader. No PSN, patches, game termination, profile locking or system database writes. Not yet tested on a console.
+Experimental notification-only playtime monitor for local PS5 profiles. Version 0.3.3 targets firmware 13.20 and 14.23 with an already running, firmware-compatible ELF loader. Console validation is pending.
 
-## Web interface (0.3.2)
+## Web interface (0.3.3)
 
 Open `http://PS5-IP:8788/` using the console's private IPv4 address. By default the dashboard opens directly and anyone on the home LAN who can reach it can change limits and grant extra time. Use the listener only on a trusted LAN. HTTP is unencrypted.
 
@@ -27,10 +27,10 @@ Use -1 for unlimited and 0 to notify immediately. Unlisted profiles are unaffect
 Native toast at 15, 5, 1 minutes remaining and once at limit. If starting inside multiple thresholds, show only the most urgent. Counters and notification flags stored separately for each local user and calendar date. Checkpoint every 30 seconds and on transitions; abrupt shutdown may lose up to 30 seconds. Monotonic sampling rejects long gaps. No work is needed while console is off: on next run the current date selects its own counter. Midnight boundary has at most one sampling interval of undercount. The web interface is embedded in the ELF; no additional web files are needed. The listener uses TCP 8788.
 
 ## Known limitations
-The initial adapter uses foreground user and running big-app title ID (PPSA/CUSA). Running big-app status is not proof of visible gameplay, so the home screen with a game left running and local multiplayer/user switching can be misattributed. Validate this on firmware 13.20 before relying on the counter. The ELF requires a loader that can keep a normal background payload running and access the exported user/system services. If those services fail the monitor does not count. No kernel offsets, injections or privilege modifications.
+The initial adapter uses foreground user and running big-app title ID (PPSA/CUSA). Running big-app status is not proof of visible gameplay, so the home screen with a game left running and local multiplayer/user switching can be misattributed. Validate this on your console before relying on the counter. The ELF requires a loader that can keep a normal background payload running and access the exported user/system services. If those services fail the monitor does not count. No kernel offsets, injections or privilege modifications.
 
 ## Build
-Install [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk), set PS5_PAYLOAD_SDK and run make. GitHub Actions build is manual. Copy the resulting ps5-playtime-control.elf to your normal payload location and configure startup in your existing manager after testing.
+Install [PS5 Payload SDK v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50), set PS5_PAYLOAD_SDK and run make. GitHub Actions build is manual. Copy the resulting ps5-playtime-control.elf to your normal payload location and configure startup in your existing manager after testing.
 
 ## Files
 Only /data/ps5-playtime-control is written. Weekly limits are stored in `limits.txt`, daily counters in `<profile>-<date>.state`, and daily extensions in `<profile>-<date>.extension`. State is saved using temporary file + fsync + rename. Delete an individual dated state file only if you intentionally want to reset that day's counter.

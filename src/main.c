@@ -160,7 +160,7 @@ int main(void) {
     umask(0077);
     configure_tz();
     int init=sceUserServiceInitialize(NULL);
-    printf("PS5 Playtime Control 0.3.2, user service init=%08x\n",(unsigned)init);
+    printf("PS5 Playtime Control 0.3.3, user service init=%08x\n",(unsigned)init);
     if(web_start()!=0) fprintf(stderr,"Web interface unavailable; continuing monitor\n");
     counter s={0}; int active=0, last_app=0, dirty=0;
     time_t last_scan=0;
