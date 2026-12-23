@@ -16,9 +16,12 @@ jobs:
       - name: Install SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-18 lld-18 llvm-18 unzip
-          curl --fail --location --retry 3 https://github.com/ps5-payload-dev/sdk/releases/download/v0.50/ps5-payload-sdk.zip -o /tmp/ps5-sdk.zip
-          unzip -q /tmp/ps5-sdk.zip -d "$RUNNER_TEMP"
+          sudo apt-get install -y clang-18 lld-18 llvm-18 wget
+          sdk_source="$RUNNER_TEMP/ps5-sdk-source"
+          git init "$sdk_source"
+          git -C "$sdk_source" fetch --depth=1 https://github.com/ps5-payload-dev/sdk.git dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
+          git -C "$sdk_source" checkout --detach FETCH_HEAD
+          make -C "$sdk_source" -j2 DESTDIR="$RUNNER_TEMP/ps5-payload-sdk" install
           echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/ps5-payload-sdk" >> "$GITHUB_ENV"
       - name: Build ELF
         run: |

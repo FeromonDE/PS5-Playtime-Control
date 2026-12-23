@@ -30,7 +30,7 @@ Native toast at 15, 5, 1 minutes remaining and once at limit. If starting inside
 The initial adapter uses foreground user and running big-app title ID (PPSA/CUSA). Running big-app status is not proof of visible gameplay, so the home screen with a game left running and local multiplayer/user switching can be misattributed. Validate this on your console before relying on the counter. The ELF requires a loader that can keep a normal background payload running and access the exported user/system services. If those services fail the monitor does not count. No kernel offsets, injections or privilege modifications.
 
 ## Build
-Install [PS5 Payload SDK v0.50](https://github.com/ps5-payload-dev/sdk/releases/tag/v0.50), set PS5_PAYLOAD_SDK and run make. GitHub Actions build is manual. Copy the resulting ps5-playtime-control.elf to your normal payload location and configure startup in your existing manager after testing.
+Build and install the [pinned PS5 Payload SDK revision](https://github.com/ps5-payload-dev/sdk/tree/dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0), set PS5_PAYLOAD_SDK and run make. The manual GitHub Actions build installs this SDK automatically. Copy the resulting ps5-playtime-control.elf to your normal payload location and configure startup in your existing manager after testing.
 
 ## Files
 Only /data/ps5-playtime-control is written. Weekly limits are stored in `limits.txt`, daily counters in `<profile>-<date>.state`, and daily extensions in `<profile>-<date>.extension`. State is saved using temporary file + fsync + rename. Delete an individual dated state file only if you intentionally want to reset that day's counter.
